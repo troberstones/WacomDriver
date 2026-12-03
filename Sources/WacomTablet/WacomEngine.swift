@@ -27,6 +27,9 @@ final class WacomEngine {
     var rawPenHook: ((PenSample) -> Void)?
     /// Fires when the tablet is seized and live.
     var onReady: (() -> Void)?
+    /// WACOM_RECORD=<path>: append every report, decoded + raw, to a CSV.
+    /// Used to compare against the Huion driver's recordings (same strokes).
+    var recordHandle: FileHandle?
 
     private var manager: IOHIDManager?
     private var device: IOHIDDevice?
@@ -76,9 +79,10 @@ final class WacomEngine {
         }
         self.device = device
         let ctx = Unmanaged.passUnretained(self).toOpaque()
-        IOHIDDeviceRegisterInputReportCallback(device, reportBuffer, bufferSize, { ctx, result, _, _, _, report, len in
+        // Timestamped variant: kernel report time (mach absolute), for recordings.
+        IOHIDDeviceRegisterInputReportWithTimeStampCallback(device, reportBuffer, bufferSize, { ctx, result, _, _, _, report, len, ts in
             guard result == kIOReturnSuccess else { return }
-            Unmanaged<WacomEngine>.fromOpaque(ctx!).takeUnretainedValue().handleReport(report, Int(len))
+            Unmanaged<WacomEngine>.fromOpaque(ctx!).takeUnretainedValue().handleReport(report, Int(len), timestamp: ts)
         }, ctx)
         switchToWacomMode(device)
         onReady?()
@@ -101,10 +105,37 @@ final class WacomEngine {
         }
     }
 
-    private func handleReport(_ report: UnsafeMutablePointer<UInt8>, _ len: Int) {
+    private static let machToSec: Double = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return Double(info.numer) / Double(info.denom) / 1e9
+    }()
+
+    private func record(_ kind: String, _ s: PenSample?, _ bytes: [UInt8], _ ts: UInt64) {
+        guard let h = recordHandle else { return }
+        let t = Double(ts) * Self.machToSec
+        let hex = bytes.map { String(format: "%02x", $0) }.joined()
+        let line: String
+        if let s {
+            line = String(format: "%.6f,%@,%d,%d,%d,%d,%d,%d,%d,%@\n", t, kind, s.x, s.y, s.pressure,
+                          s.tiltX, s.tiltY, s.barrel1 ? 1 : 0, s.barrel2 ? 1 : 0, hex)
+        } else {
+            line = String(format: "%.6f,%@,,,,,,,,%@\n", t, kind, hex)
+        }
+        h.write(line.data(using: .utf8)!)
+    }
+
+    private func handleReport(_ report: UnsafeMutablePointer<UInt8>, _ len: Int, timestamp: UInt64 = 0) {
         guard len >= 10 else { return }
         let bytes = Array(UnsafeBufferPointer(start: report, count: len))
-        switch WacomProtocol.parse(bytes) {
+        let parsed = WacomProtocol.parse(bytes)
+        switch parsed {
+        case .penData(let s): record("pen", s, bytes, timestamp)
+        case .proximityIn: record("in", nil, bytes, timestamp)
+        case .proximityOut: record("out", nil, bytes, timestamp)
+        default: break
+        }
+        switch parsed {
         case .penData(let s):
             if debug { print("pen x=\(s.x) y=\(s.y) p=\(s.pressure) tilt=(\(s.tiltX),\(s.tiltY)) b1=\(s.barrel1) b2=\(s.barrel2)") }
             rawPenHook?(s)
